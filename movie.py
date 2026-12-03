@@ -1,98 +1,149 @@
+import json
+import re
+from urllib.parse import quote_plus
 from bs4 import BeautifulSoup
 import requests
 from fake_useragent import UserAgent
 
-def requestUrl_and_bs4(url:str):
-    agents = UserAgent().random
-    user_agent={"User-Agent": agents}
 
-    #Requests 
-    html = requests.get(url, headers=user_agent)
-    soup = BeautifulSoup(html.text, 'html.parser')
+def fetch_soup(url: str):
+    try:
+        ua = UserAgent().random
+    except Exception:
+        ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        )
 
-    return soup
+    headers = {
+        "User-Agent": ua,
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
 
-
-def getMovieDetails(movieName:str):
-    url = 'https://www.imdb.com'
-    query = '/search/title?title='
-    movieDetails = {}
-    movienamequery = query+'+'.join(movieName.strip().split(' '))
-    website_url = url+movienamequery+'&title_type=feature'
-
-    bs = requestUrl_and_bs4(website_url)
-
-    result = bs.find('a', {'class': 'ipc-title-link-wrapper'})
-    if result is None:
+    try:
+        response = requests.get(url, headers=headers, timeout=15)
+        if response.status_code != 200:
+            print(f"[Debug] HTTP {response.status_code} for {url}")
+            return None
+        return BeautifulSoup(response.text, "html.parser")
+    except requests.RequestException as exc:
+        print(f"[Debug] Request error: {exc}")
         return None
 
-    movielink = url+result.attrs['href']
 
-    bs = requestUrl_and_bs4(movielink)
+def extract_json_ld(soup: BeautifulSoup) -> dict:
+    for script in soup.find_all("script", type="application/ld+json"):
+        if not script.string:
+            continue
+        try:
+            data = json.loads(script.string)
+            if isinstance(data, dict) and data.get("@type") in ("Movie", "TVSeries"):
+                return data
+        except json.JSONDecodeError:
+            continue
+    return {}
 
-    #Movie name
-    movieDetails['name'] = bs.find('h1', {'data-testid': 'hero__pageTitle'}).text
 
-    #Movie year
-    box_one = bs.find('div', {'class': 'sc-b7c53eda-0 dUpRPQ'}).ul
-    box = box_one.find_all('li')
-    try:
-        movieDetails['year'] = box[0].text
-    except AttributeError:
-        movieDetails['year'] = 'Not available'
+def names_from_people(people) -> list[str]:
+    if not people:
+        return ["Not available"]
+    if isinstance(people, dict):
+        people = [people]
+    names = []
+    for person in people:
+        if isinstance(person, dict) and person.get("name"):
+            names.append(person["name"])
+    return names if names else ["Not available"]
 
-    #Genres
-    box_two = bs.find('div', {'data-testid': "genres"})
-    movieDetails['genres'] = [
-       i.text for i in box_two.select('div.ipc-chip-list__scroller>a>span')]
-    
-    #Ratings
-    try:
-        movieDetails['rating'] = f"{bs.find(
-            'div', {'data-testid': 'hero-rating-bar__aggregate-rating__score'}).span.text}/10 ({bs.find('div', {'class': 'sc-bde20123-3 gPVQxL'}).text})"
-        movieDetails['runtime'] = box[2].text.strip()
-    except AttributeError:
-        movieDetails['rating'] = 'Not yet rated'
-        movieDetails['runtime'] = 'Not available'
 
-    #Movie release date
-    movie_release_dates_url= f"{url}{box[0].a.attrs['href']}" 
-    soup = requestUrl_and_bs4(movie_release_dates_url)
+def getMovieDetails(movieName: str):
+    clean_name = movieName.strip()
+    if not clean_name:
+        return None
 
-    movieDetails['release_date'] = soup.select_one('#rel_1 > div > ul > li > span.ipc-metadata-list-item__list-content-item').text
+    base_url = "https://www.imdb.com"
+    search_url = f"{base_url}/find/?q={quote_plus(clean_name)}&s=tt"
+    soup = fetch_soup(search_url)
+    if soup is None:
+        return None
 
-    creditSummary = bs.select('div.ipc-metadata-list-item__content-container > ul')
+    # Find first title link (/title/tt...)
+    link_tag = soup.find("a", href=re.compile(r"^/title/tt\d+/"))
+    if link_tag is None:
+        return None
 
-    movieDetails['directors'] = [i.text for i in creditSummary[0].select('li>a')]
-    
-    try:
-        movieDetails['cast'] = [i.text for i in creditSummary[2].select('li>a')]
-        movieDetails['writers'] = [i.text for i in creditSummary[1].select('li>a')]
+    movie_path = link_tag["href"].split("?")[0]
+    movie_url = f"{base_url}{movie_path}"
+    detail_soup = fetch_soup(movie_url)
+    if detail_soup is None:
+        return None
 
-    except IndexError:
-        movieDetails['cast']=movieDetails['writers']
-        movieDetails['writers']='Not found'
+    ld = extract_json_ld(detail_soup)
 
-    movieDetails['plot'] = bs.find('span', {'data-testid': 'plot-l'}).text.strip()
-   
-    return movieDetails
+    h1_tag = detail_soup.find("h1", {"data-testid": "hero__pageTitle"})
+    title = (
+        ld.get("name")
+        or (h1_tag.get_text(strip=True) if h1_tag else clean_name)
+    )
+
+    date_published = ld.get("datePublished", "Not available")
+    year = date_published[:4] if len(date_published) >= 4 and date_published[:4].isdigit() else "Not available"
+
+    genres = ld.get("genre")
+    if isinstance(genres, str):
+        genres = [genres]
+    elif not isinstance(genres, list) or not genres:
+        genres = ["Not available"]
+
+    agg_rating = ld.get("aggregateRating") or {}
+    rating_val = agg_rating.get("ratingValue")
+    rating_count = agg_rating.get("ratingCount")
+    if rating_val is not None:
+        rating = f"{rating_val}/10 ({rating_count} votes)" if rating_count else f"{rating_val}/10"
+    else:
+        rating = "Not yet rated"
+
+    duration = ld.get("duration", "Not available")
+    directors = names_from_people(ld.get("director"))
+    writers = names_from_people(ld.get("creator"))
+    cast = names_from_people(ld.get("actor"))
+
+    plot_tag = detail_soup.find("span", {"data-testid": "plot-l"})
+    plot = ld.get("description") or (plot_tag.get_text(strip=True) if plot_tag else "Not available")
+
+    return {
+        "name": title,
+        "year": year,
+        "rating": rating,
+        "runtime": duration,
+        "release_date": date_published,
+        "genres": genres,
+        "directors": directors,
+        "writers": writers,
+        "cast": cast,
+        "plot": plot,
+    }
+
 
 def main():
-    movieName = input('Enter the movie name : \n')
+    movieName = input("Enter the movie name : \n")
     movieDetails = getMovieDetails(movieName)
     if movieDetails is None:
-        print('No movie found with given name!!!!!')
+        print("No movie found with given name!!!!!")
         quit()
-    print('\n{movie} ({year})'.format(
-        movie=movieDetails['name'], year=movieDetails['year']))
-    print('Rating:', movieDetails['rating'])
-    print('Runtime:', movieDetails['runtime'])
-    print('Release Date:', movieDetails['release_date'])
-    print('Genres:', ', '.join(movieDetails['genres']))
-    print('Director:', ', '.join(movieDetails['directors']))
-    print('Writer:', ', '.join(movieDetails['writers']))
-    print('Cast:', ', '.join(movieDetails['cast']))
-    print('Plot Summary:\n', movieDetails['plot'])
+
+    print(f"\n{movieDetails['name']} ({movieDetails['year']})")
+    print("Rating:", movieDetails["rating"])
+    print("Runtime:", movieDetails["runtime"])
+    print("Release Date:", movieDetails["release_date"])
+    print("Genres:", ", ".join(movieDetails["genres"]))
+    print("Director:", ", ".join(movieDetails["directors"]))
+    print("Writer:", ", ".join(movieDetails["writers"]))
+    print("Cast:", ", ".join(movieDetails["cast"]))
+    print("Plot Summary:\n", movieDetails["plot"])
+
 
 if __name__ == "__main__":
     main()
